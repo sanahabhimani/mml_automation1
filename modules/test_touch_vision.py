@@ -434,6 +434,7 @@ def write_test_touch_detail_log(path, touch_info, image_path, fov_mm, fov_source
             cuttype=touch_info.get("cuttype"),
             test_touch_index=touch_info["test_touch_index"],
             image=Path(image_path).name,
+            overlay=Path(ml_result["overlay_path"]).name if (ml_result or {}).get("overlay_path") else None,
             fov_mm=fov_mm,
             fov_source=fov_source,
             status=assessment["status"],
@@ -453,6 +454,24 @@ def write_test_touch_detail_log(path, touch_info, image_path, fov_mm, fov_source
         logger.exception("Could not write test_touch_detail.jsonl (test_touch.log is unaffected)")
 
 
+def save_overlay_for_result(ml_result, image_path, overlay_dir):
+    """Save the overlay (all detected cut lines in red, the selected lowest touch in green, with its predicted
+    length) as <image stem>_overlay.png in overlay_dir. Returns the saved path, or None.
+
+    Kept separate from the prediction on purpose: if the overlay cannot be drawn or written, the length
+    prediction is still logged. Never raises.
+    """
+    selected = (ml_result or {}).get("selected_prediction")
+    if selected is None or overlay_dir is None:
+        return None
+    try:
+        out_path = Path(overlay_dir) / (Path(image_path).stem + "_overlay.png")
+        return vision.save_prediction_overlay(ml_result["regressor_result"], selected["touch_id"], out_path)
+    except Exception:
+        logger.exception("Could not save the overlay for %s (the prediction is unaffected)", image_path)
+        return None
+
+
 def _vision_step(path, touch_info, image_path, vision_config, capture_result=None, fov_mm=None):
     """Check the image is on disk, resolve the FOV, run the models, assess, and write both logs."""
     models = vision_config["models"]
@@ -469,8 +488,13 @@ def _vision_step(path, touch_info, image_path, vision_config, capture_result=Non
             fov_mm=fov_mm,
             models=models,
             threshold=vision_config.get("unet_threshold"),   # None -> threshold from model_recipe.json
-            overlay_dir=vision_config.get("overlay_dir", None),
-        )
+            overlay_dir=None,                                  # the overlay is saved just below, so a drawing/writing
+        )                                                      # problem can never cost us the prediction
+        # Overlays go in the same folder as test_touch.log (`path`) unless vision_config["overlay_dir"] says
+        # otherwise; vision_config["save_overlays"] = False turns them off.
+        if vision_config.get("save_overlays", True):
+            ml_result["overlay_path"] = save_overlay_for_result(
+                ml_result, image_path, vision_config.get("overlay_dir") or path)
         assessment = assess_prediction(ml_result, vision_config, fov_mm=fov_mm, fov_source=fov_source)
         for reason in assessment["reasons"]:
             logger.warning("%sTest touch #%s: %s (%s)", _touch_label(touch_info), index, reason, image_path)
